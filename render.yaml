@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: ai-auto-social-clipping
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: DATA_DIR
+        value: /tmp/clipdata
+      - key: MAX_DURATION_SEC
+        value: "1800"

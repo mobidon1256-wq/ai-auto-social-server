@@ -20,6 +20,13 @@ DATA.mkdir(parents=True, exist_ok=True)
 MAX_DURATION = int(os.environ.get("MAX_DURATION_SEC", "1800"))   # 30 min cap (free tier)
 MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "720"))
 JOB_TTL = int(os.environ.get("JOB_TTL_SEC", str(6 * 3600)))     # clips deleted after 6h
+# A paid plan alone does not stop crashes: without a limit, every request
+# starts its own download + ffmpeg at once and a small machine runs out of
+# RAM/disk. Default to one clipping job at a time (raise via env on a
+# bigger plan); extra requests wait in queue instead of taking it down.
+MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("MAX_CONCURRENT_JOBS", "1")))
+MAX_QUEUED_JOBS = max(1, int(os.environ.get("MAX_QUEUED_JOBS", "20")))
+job_slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 
 HOOKS = {
     "Viral": ["Wait for the end!", "Nobody expected this!", "This broke the internet", "Watch till the end!"],
@@ -261,6 +268,17 @@ def process_job(jid, req: ClipRequest, base_url):
     except Exception as e:
         set_job(jid, status="error", progress=0, message=str(e)[:500], clips=[])
 
+def run_job(jid, req, base_url):
+    """Run at most MAX_CONCURRENT_JOBS clipping jobs at once; queue the rest."""
+    if not job_slots.acquire(blocking=False):
+        set_job(jid, status="queued", progress=2,
+                message="Queue mein hai — pehle wale clips ban jayen to aap ke shuru honge…")
+        job_slots.acquire()
+    try:
+        process_job(jid, req, base_url)
+    finally:
+        job_slots.release()
+
 def cleanup_old():
     while True:
         time.sleep(1800)
@@ -290,11 +308,16 @@ def create_clip(req: ClipRequest, request: Request):
     url = (req.url or "").strip()
     if not re.match(r"^https?://", url):
         raise HTTPException(400, "Paste a valid http(s) video link")
+    with jobs_lock:
+        active = sum(1 for d in jobs.values()
+                     if d.get("status") in ("queued", "downloading", "analyzing", "cutting"))
+    if active >= MAX_CONCURRENT_JOBS + MAX_QUEUED_JOBS:
+        raise HTTPException(429, "Server busy hai, thodi dair baad phir try karen")
     jid = uuid.uuid4().hex[:12]
     base_url = str(request.base_url).rstrip("/")
     set_job(jid, status="queued", progress=2, message="Queued…", clips=[],
             created_at=time.time())
-    threading.Thread(target=process_job, args=(jid, req, base_url), daemon=True).start()
+    threading.Thread(target=run_job, args=(jid, req, base_url), daemon=True).start()
     return {"job_id": jid, "status": "queued"}
 
 @app.get("/api/jobs/{job_id}")
